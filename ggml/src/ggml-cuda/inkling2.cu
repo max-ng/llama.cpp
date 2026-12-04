@@ -364,6 +364,37 @@ static __global__ void loop_ctrl_up_f32(
     }
 }
 
+// one thread per element, rounded like the separate multiplies and add. dst can be cur or msg
+static __global__ void fixed_gate_f32(
+        const float * cur, const float * msg, const float * a, const float * b, float * dst,
+        const int n, const int64_t total) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (i >= total) {
+        return;
+    }
+
+    const int ch = i % n;
+    dst[i] = __fadd_rn(__fmul_rn(cur[i], a[ch]), __fmul_rn(msg[i], b[ch]));
+}
+
+void ggml_cuda_op_fixed_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg,
+        const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst) {
+    const int64_t n     = cur->ne[0];
+    const int64_t total = ggml_nelements(cur);
+
+    GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(msg) && ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_nelements(msg) == total && ggml_nelements(dst) == total && a->ne[0] == n && b->ne[0] == n);
+
+    const int block_size = 256;
+    const ggml_cuda_kernel_launch_params params(dim3((total + block_size - 1)/block_size, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(fixed_gate_f32, params,
+            (const float *) cur->data, (const float *) msg->data, (const float *) a->data, (const float *) b->data,
+            (float *) dst->data, (int) n, total);
+}
+
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst) {
     const int64_t n    = cur->ne[0];

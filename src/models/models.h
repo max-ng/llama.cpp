@@ -2678,6 +2678,8 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct loop_layer {
         ggml_tensor * msg_query = nullptr;
+        // fixed gates: for each later pass and controller, a then b, one value per channel. replaces the controllers
+        ggml_tensor * gate_fixed = nullptr;
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
@@ -2695,9 +2697,12 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
                 int64_t offset);
-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, int ip);
 
     protected:
+        // index of the looped pass being built, selects its fixed gates
+        int loop_pass = 0;
+
         // the helpers alone, a derived graph builds its own body
         struct no_build {};
         graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}

@@ -1645,6 +1645,56 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     return n - 1;
 }
 
+// fixed loop gate: MUL(cur, a) -> VIEW(b) -> MUL(msg, b) -> ADD, a and b hold one value per channel
+static int ggml_cuda_try_fuse_fixed_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_ADD };
+    const int n = 4;
+
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor ** nd = cgraph->nodes + i;
+    for (int k = 0; k < n; ++k) {
+        if (nd[k]->op != ops[k]) {
+            return 0;
+        }
+    }
+
+    // dst can be cur or msg in place, every element only reads its own index
+    const auto partial_overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * xs = (const char *) x->data;
+        const char * ys = (const char *) y->data;
+        return xs != ys && xs < ys + ggml_nbytes(y) && ys < xs + ggml_nbytes(x);
+    };
+    const auto per_channel = [](const ggml_tensor * w, int64_t n_ch) {
+        return w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->ne[0] == n_ch && ggml_nelements(w) == n_ch;
+    };
+
+    const ggml_tensor * cur = nd[0]->src[0];
+    const ggml_tensor * a   = nd[0]->src[1];
+    const ggml_tensor * msg = nd[2]->src[0];
+    const ggml_tensor * b   = nd[2]->src[1];
+    ggml_tensor *       dst = nd[3];
+
+    if (b != nd[1] || dst->src[0] != nd[0] || dst->src[1] != nd[2]) {
+        return 0;
+    }
+    if (cur->type != GGML_TYPE_F32 || msg->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_is_contiguous(dst) ||
+        !ggml_are_same_shape(cur, msg) || !ggml_are_same_shape(cur, dst) ||
+        !per_channel(a, cur->ne[0]) || !per_channel(b, cur->ne[0])) {
+        return 0;
+    }
+
+    const int outs[] = { i + n - 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 1) || partial_overlap(dst, cur) || partial_overlap(dst, msg)) {
+        return 0;
+    }
+
+    ggml_cuda_op_fixed_gate(*cuda_ctx, cur, msg, a, b, dst);
+    return n - 1;
+}
+
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
 static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1943,6 +1993,10 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
         case GGML_OP_RMS_NORM:
             return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
         case GGML_OP_MUL:
+            if (int n = ggml_cuda_try_fuse_fixed_gate(cuda_ctx, cgraph, i)) {
+                return n;
+            }
+            return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
         case GGML_OP_L2_NORM:
             return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
         case GGML_OP_SCALE:
